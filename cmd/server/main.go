@@ -134,105 +134,140 @@ var (
   {{end}}
 </div>`
 
-	// Compiled templates controlled from same place
+	// Compiled templates
 	tplLayout  = template.Must(template.New("layout").Parse(layoutHTML))
 	tplIndex   = template.Must(template.New("index").Parse(indexHTML))
 	tplResults = template.Must(template.New("results").Parse(resultsHTML))
-
-	// Global mutable state (routing + metrics + config all here).
-	requestCount   uint64
-	lastStatusCode int32
-	startTime      = time.Now()
 )
 
-// omniHandler: one handler to rule them all.
-// It routes, logs, renders, filters, calculates metrics, and serves JSON.
-func omniHandler(w http.ResponseWriter, r *http.Request) {
-	atomic.AddUint64(&requestCount, 1)
-	path := r.URL.Path
 
-	begin := time.Now()
-	defer func() {
-		d := time.Since(begin)
-		log.Printf("%s %s %d %s", r.Method, r.URL.Path, atomic.LoadInt32(&lastStatusCode), d)
-	}()
-
-	if path == "/health" {
-		atomic.StoreInt32(&lastStatusCode, http.StatusOK)
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("ok"))
-		return
-	}
-	if path == "/metrics" {
-		uptime := time.Since(startTime).Seconds()
-		atomic.StoreInt32(&lastStatusCode, http.StatusOK)
-		w.Header().Set("Content-Type", "text/plain; version=0.0.4")
-		_, _ = w.Write([]byte(
-			"# HELP leaflove_requests_total Total HTTP requests.\n" +
-				"# TYPE leaflove_requests_total counter\n" +
-				"leaflove_requests_total " + strconv.FormatUint(atomic.LoadUint64(&requestCount), 10) + "\n" +
-				"# HELP leaflove_uptime_seconds Process uptime in seconds.\n" +
-				"# TYPE leaflove_uptime_seconds gauge\n" +
-				"leaflove_uptime_seconds " + strconv.FormatFloat(uptime, 'f', 0, 64) + "\n"))
-		return
-	}
-
-	// Homepage SSR.
-	if path == "/" && r.Method == http.MethodGet {
-		atomic.StoreInt32(&lastStatusCode, http.StatusOK)
-		renderHTML(w, tplIndex, nil)
-		return
-	}
-
-	// HTML form submit → recommendations (business logic in handler).
-	if path == "/recommend" && r.Method == http.MethodPost {
-		if err := r.ParseForm(); err != nil {
-			atomic.StoreInt32(&lastStatusCode, http.StatusBadRequest)
-			http.Error(w, "invalid form", http.StatusBadRequest)
-			return
-		}
-		prefs := models.PlantPreferences{
-			LightCondition: r.FormValue("lightCondition"),
-			CareLevel:      r.FormValue("careLevel"),
-			PlantType:      r.FormValue("plantType"),
-			Location:       r.FormValue("location"),
-			Size:           r.FormValue("size"),
-		}
-
-		recs := filterPlants(prefs)
-
-		atomic.StoreInt32(&lastStatusCode, http.StatusOK)
-		renderHTML(w, tplResults, map[string]any{
-			"Plants":      recs,
-			"Preferences": prefs,
-			"Count":       len(recs),
-		})
-		return
-	}
-
-	if path == "/api/recommend" && r.Method == http.MethodGet {
-		q := r.URL.Query()
-		prefs := models.PlantPreferences{
-			LightCondition: q.Get("lightCondition"),
-			CareLevel:      q.Get("careLevel"),
-			PlantType:      q.Get("plantType"),
-			Location:       q.Get("location"),
-			Size:           q.Get("size"),
-		}
-		recs := filterPlants(prefs)
-
-		atomic.StoreInt32(&lastStatusCode, http.StatusOK)
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(recs)
-		return
-	}
-
-	// Fallback
-	atomic.StoreInt32(&lastStatusCode, http.StatusNotFound)
-	http.NotFound(w, r)
+type Metrics struct {
+	requestCount uint64
+	startTime    time.Time
+	lastStatus   int32
 }
 
-// filterPlants: embeds business rules, sorting and helpers
+func NewMetrics() *Metrics { return &Metrics{startTime: time.Now()} }
+func (m *Metrics) Inc()                     { atomic.AddUint64(&m.requestCount, 1) }
+func (m *Metrics) Count() uint64            { return atomic.LoadUint64(&m.requestCount) }
+func (m *Metrics) Uptime() float64          { return time.Since(m.startTime).Seconds() }
+func (m *Metrics) SetLastStatus(c int)      { atomic.StoreInt32(&m.lastStatus, int32(c)) }
+func (m *Metrics) LastStatus() int          { return int(atomic.LoadInt32(&m.lastStatus)) }
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (sr *statusRecorder) WriteHeader(code int) {
+	sr.status = code
+	sr.ResponseWriter.WriteHeader(code)
+}
+
+func WithMetricsAndLogging(m *Metrics, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		m.Inc()
+
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(rec, r)
+
+		m.SetLastStatus(rec.status)
+		log.Printf("%s %s %d %s", r.Method, r.URL.Path, rec.status, time.Since(start))
+	})
+}
+
+
+type App struct {
+	metrics *Metrics
+}
+
+func NewApp(m *Metrics) *App { return &App{metrics: m} }
+
+// GET /health
+func (a *App) HealthHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.NotFound(w, r)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte("ok"))
+}
+
+// GET /metrics
+func (a *App) MetricsHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
+	_, _ = w.Write([]byte(
+		"# HELP leaflove_requests_total Total HTTP requests.\n" +
+			"# TYPE leaflove_requests_total counter\n" +
+			"leaflove_requests_total " + strconv.FormatUint(a.metrics.Count(), 10) + "\n" +
+			"# HELP leaflove_uptime_seconds Process uptime in seconds.\n" +
+			"# TYPE leaflove_uptime_seconds gauge\n" +
+			"leaflove_uptime_seconds " + strconv.FormatFloat(a.metrics.Uptime(), 'f', 0, 64) + "\n"))
+}
+
+// GET /
+func (a *App) IndexHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet || r.URL.Path != "/" {
+		http.NotFound(w, r)
+		return
+	}
+	renderHTML(w, tplIndex, nil)
+}
+
+// POST /recommend (HTML)
+func (a *App) RecommendHTMLHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.NotFound(w, r)
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "invalid form", http.StatusBadRequest)
+		return
+	}
+	prefs := models.PlantPreferences{
+		LightCondition: r.FormValue("lightCondition"),
+		CareLevel:      r.FormValue("careLevel"),
+		PlantType:      r.FormValue("plantType"),
+		Location:       r.FormValue("location"),
+		Size:           r.FormValue("size"),
+	}
+	recs := filterPlants(prefs)
+	renderHTML(w, tplResults, map[string]any{
+		"Plants":      recs,
+		"Preferences": prefs,
+		"Count":       len(recs),
+	})
+}
+
+// GET /api/recommend (JSON)
+func (a *App) RecommendAPIHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.NotFound(w, r)
+		return
+	}
+	q := r.URL.Query()
+	prefs := models.PlantPreferences{
+		LightCondition: q.Get("lightCondition"),
+		CareLevel:      q.Get("careLevel"),
+		PlantType:      q.Get("plantType"),
+		Location:       q.Get("location"),
+		Size:           q.Get("size"),
+	}
+	recs := filterPlants(prefs)
+
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(recs); err != nil {
+		http.Error(w, "encode error", http.StatusInternalServerError)
+		return
+	}
+}
+
+
 func filterPlants(p models.PlantPreferences) []models.Plant {
 	var out []models.Plant
 	for _, plant := range data.Plants {
@@ -262,11 +297,9 @@ func contains(list []string, val string) bool {
 	return false
 }
 
-// renderHTML: template composition owned by same package-level
 func renderHTML(w http.ResponseWriter, t *template.Template, data any) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 
-	// One-off composition inside the renderer
 	var sb strings.Builder
 	if err := t.Execute(&sb, data); err != nil {
 		http.Error(w, "template error: "+err.Error(), http.StatusInternalServerError)
@@ -278,34 +311,42 @@ func renderHTML(w http.ResponseWriter, t *template.Template, data any) {
 	}
 }
 
+
 func main() {
-	// Logging setup
 	logFile := os.Getenv("LOG_FILE")
 	if logFile == "" {
 		logFile = "server.log"
 	}
 	f, err := os.OpenFile(logFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err == nil {
-		log.SetOutput(f) 
+		log.SetOutput(f)
 	} else {
 		log.Printf("failed to open log file %q: %v", logFile, err)
 	}
 
 	mux := http.NewServeMux()
 
-	// Static file serving configured here.
+	// Static files
 	fs := http.FileServer(http.Dir("web/static"))
 	mux.Handle("/static/", http.StripPrefix("/static/", fs))
 
-	mux.HandleFunc("/", omniHandler)
-	mux.HandleFunc("/recommend", omniHandler)
-	mux.HandleFunc("/api/recommend", omniHandler)
-	mux.HandleFunc("/health", omniHandler)
-	mux.HandleFunc("/metrics", omniHandler)
+	// App + metrics
+	metrics := NewMetrics()
+	app := NewApp(metrics)
+
+	// Routes
+	mux.HandleFunc("/", app.IndexHandler)
+	mux.HandleFunc("/recommend", app.RecommendHTMLHandler)
+	mux.HandleFunc("/api/recommend", app.RecommendAPIHandler)
+	mux.HandleFunc("/health", app.HealthHandler)
+	mux.HandleFunc("/metrics", app.MetricsHandler)
+
+	// Wrap all with metrics+logging middleware
+	root := WithMetricsAndLogging(metrics, mux)
 
 	addr := ":8080"
 	log.Printf("Leaf Love Advisor (Go) listening on %s", addr)
-	if err := http.ListenAndServe(addr, mux); err != nil {
+	if err := http.ListenAndServe(addr, root); err != nil {
 		log.Fatal(err)
 	}
 }
